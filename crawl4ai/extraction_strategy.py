@@ -557,6 +557,11 @@ class LLMExtractionStrategy(ExtractionStrategy):
             api_base: The base URL for the API request.
             extra_args: Additional arguments for the API request, such as temperature, max_tokens, etc.
         """
+        # Backward compatibility: some examples use llmConfig (camelCase).
+        legacy_llm_config = kwargs.pop("llmConfig", None)
+        if llm_config is None and legacy_llm_config is not None:
+            llm_config = legacy_llm_config
+
         super().__init__( input_format=input_format, **kwargs)
         self.llm_config = llm_config
         if not self.llm_config:
@@ -569,7 +574,7 @@ class LLMExtractionStrategy(ExtractionStrategy):
         self.schema = schema
         if schema:
             self.extract_type = "schema"
-        self.force_json_response = force_json_response
+        self.force_json_response = force_json_response or bool(schema)
         self.chunk_token_threshold = chunk_token_threshold or CHUNK_TOKEN_THRESHOLD
         self.overlap_rate = overlap_rate
         self.word_token_rate = word_token_rate
@@ -597,6 +602,131 @@ class LLMExtractionStrategy(ExtractionStrategy):
             raise AttributeError(f"Setting '{name}' is deprecated. {self._UNWANTED_PROPS[name]}")
         
         super().__setattr__(name, value)  
+
+    def _effective_extra_args(self) -> Dict[str, Any]:
+        extra_args = dict(self.extra_args or {})
+        if self.extract_type == "schema" and self.schema:
+            extra_args.setdefault(
+                "response_format",
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "crawl4ai_schema_extraction",
+                        "schema": self.schema,
+                        "strict": True,
+                    },
+                },
+            )
+        return extra_args
+
+    @staticmethod
+    def _parse_json_candidate(candidate: Any) -> Any:
+        if isinstance(candidate, (dict, list)):
+            return candidate
+        if not isinstance(candidate, str):
+            return None
+        stripped = candidate.strip()
+        if not stripped or stripped[0] not in "[{":
+            return None
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return None
+
+    @staticmethod
+    def _content_to_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, dict):
+            text = content.get("text")
+            if isinstance(text, str):
+                return text
+            nested = content.get("content")
+            if isinstance(nested, str):
+                return nested
+            return ""
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                    continue
+                if isinstance(item, dict):
+                    text = item.get("text")
+                    if isinstance(text, str):
+                        parts.append(text)
+                        continue
+                    nested = item.get("content")
+                    if isinstance(nested, str):
+                        parts.append(nested)
+                        continue
+                text_attr = getattr(item, "text", None)
+                if isinstance(text_attr, str):
+                    parts.append(text_attr)
+            return "\n".join(parts)
+        text_attr = getattr(content, "text", None)
+        if isinstance(text_attr, str):
+            return text_attr
+        return ""
+
+    def _normalize_blocks(self, parsed: Any) -> List[Dict[str, Any]]:
+        if parsed is None:
+            return []
+
+        if isinstance(parsed, dict):
+            if parsed.get("type") == "array" and isinstance(parsed.get("items"), list):
+                return self._normalize_blocks(parsed["items"])
+            if set(parsed.keys()) == {"items"} and isinstance(parsed["items"], list):
+                return self._normalize_blocks(parsed["items"])
+
+            nested_content = parsed.get("content")
+            nested = self._parse_json_candidate(nested_content)
+            if nested is not None:
+                nested_blocks = self._normalize_blocks(nested)
+                if nested_blocks:
+                    return nested_blocks
+            return [parsed]
+
+        if isinstance(parsed, list):
+            blocks: List[Dict[str, Any]] = []
+            for item in parsed:
+                item_blocks = self._normalize_blocks(item)
+                if item_blocks:
+                    blocks.extend(item_blocks)
+            return blocks
+
+        nested = self._parse_json_candidate(parsed)
+        if nested is not None:
+            return self._normalize_blocks(nested)
+        return []
+
+    def _extract_blocks_from_response_content(self, content: Any) -> List[Dict[str, Any]]:
+        parsed = self._parse_json_candidate(content)
+        blocks = self._normalize_blocks(parsed)
+        if blocks:
+            return blocks
+
+        text_content = self._content_to_text(content)
+        if text_content:
+            try:
+                xml_blocks = extract_xml_data(["blocks"], text_content)["blocks"]
+                parsed_xml = self._parse_json_candidate(xml_blocks)
+                blocks = self._normalize_blocks(parsed_xml)
+                if blocks:
+                    return blocks
+            except Exception:
+                pass
+
+            parsed_items, unparsed = split_and_parse_json_objects(text_content)
+            blocks = [item for item in parsed_items if isinstance(item, dict)]
+            if unparsed:
+                blocks.append(
+                    {"index": 0, "error": True, "tags": ["error"], "content": unparsed}
+                )
+            if blocks:
+                return blocks
+
+        raise ValueError("Unable to parse extraction response content.")
         
     def extract(self, url: str, ix: int, html: str) -> List[Dict[str, Any]]:
         """
@@ -647,8 +777,8 @@ class LLMExtractionStrategy(ExtractionStrategy):
                 prompt_with_variables,
                 self.llm_config.api_token,
                 base_url=self.llm_config.base_url,
-                json_response=self.force_json_response,
-                extra_args=self.extra_args,
+                json_response=self.force_json_response or self.extract_type == "schema",
+                extra_args=self._effective_extra_args(),
                 base_delay=self.llm_config.backoff_base_delay,
                 max_attempts=self.llm_config.backoff_max_attempts,
                 exponential_factor=self.llm_config.backoff_exponential_factor
@@ -674,30 +804,12 @@ class LLMExtractionStrategy(ExtractionStrategy):
 
             try:
                 content = response.choices[0].message.content
-                blocks = None
-
-                if self.force_json_response:
-                    blocks = json.loads(content)
-                    if isinstance(blocks, dict):
-                        # If it has only one key which calue is list then assign that to blocks, exampled: {"news": [..]}
-                        if len(blocks) == 1 and isinstance(list(blocks.values())[0], list):
-                            blocks = list(blocks.values())[0]
-                        else:
-                            # If it has only one key which value is not list then assign that to blocks, exampled: { "article_id": "1234", ... }
-                            blocks = [blocks]
-                    elif isinstance(blocks, list):
-                        # If it is a list then assign that to blocks
-                        blocks = blocks
-                else: 
-                    # blocks = extract_xml_data(["blocks"], response.choices[0].message.content)["blocks"]
-                    blocks = extract_xml_data(["blocks"], content)["blocks"]
-                    blocks = json.loads(blocks)
-
+                blocks = self._extract_blocks_from_response_content(content)
                 for block in blocks:
-                    block["error"] = False
+                    block.setdefault("error", False)
             except Exception:
                 parsed, unparsed = split_and_parse_json_objects(
-                    response.choices[0].message.content
+                    self._content_to_text(response.choices[0].message.content)
                 )
                 blocks = parsed
                 if unparsed:
@@ -847,8 +959,8 @@ class LLMExtractionStrategy(ExtractionStrategy):
                 prompt_with_variables,
                 self.llm_config.api_token,
                 base_url=self.llm_config.base_url,
-                json_response=self.force_json_response,
-                extra_args=self.extra_args,
+                json_response=self.force_json_response or self.extract_type == "schema",
+                extra_args=self._effective_extra_args(),
                 base_delay=self.llm_config.backoff_base_delay,
                 max_attempts=self.llm_config.backoff_max_attempts,
                 exponential_factor=self.llm_config.backoff_exponential_factor
@@ -874,26 +986,12 @@ class LLMExtractionStrategy(ExtractionStrategy):
 
             try:
                 content = response.choices[0].message.content
-                blocks = None
-
-                if self.force_json_response:
-                    blocks = json.loads(content)
-                    if isinstance(blocks, dict):
-                        if len(blocks) == 1 and isinstance(list(blocks.values())[0], list):
-                            blocks = list(blocks.values())[0]
-                        else:
-                            blocks = [blocks]
-                    elif isinstance(blocks, list):
-                        blocks = blocks
-                else:
-                    blocks = extract_xml_data(["blocks"], content)["blocks"]
-                    blocks = json.loads(blocks)
-
+                blocks = self._extract_blocks_from_response_content(content)
                 for block in blocks:
-                    block["error"] = False
+                    block.setdefault("error", False)
             except Exception:
                 parsed, unparsed = split_and_parse_json_objects(
-                    response.choices[0].message.content
+                    self._content_to_text(response.choices[0].message.content)
                 )
                 blocks = parsed
                 if unparsed:

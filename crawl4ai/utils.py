@@ -1739,6 +1739,41 @@ def extract_xml_data(tags, string):
     return data
 
 
+_GPT5_UNSUPPORTED_PARAMS = {"temperature", "top_p", "logprobs", "top_logprobs"}
+
+
+def _is_openai_gpt5_provider(provider: Optional[str]) -> bool:
+    normalized = (provider or "").strip().lower()
+    return normalized.startswith("openai/gpt-5") or normalized.startswith(
+        "openai/responses/gpt-5"
+    )
+
+
+def _build_completion_extra_args(
+    provider: Optional[str],
+    api_token: Optional[str],
+    base_url: Optional[str],
+    json_response: bool,
+    extra_args: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    merged: Dict[str, Any] = {"api_key": api_token}
+    if base_url:
+        merged["base_url"] = base_url
+
+    if extra_args:
+        merged.update(extra_args)
+
+    # Keep legacy JSON-mode behavior as fallback when no explicit response format is supplied.
+    if json_response and "response_format" not in merged:
+        merged["response_format"] = {"type": "json_object"}
+
+    if _is_openai_gpt5_provider(provider):
+        for key in _GPT5_UNSUPPORTED_PARAMS:
+            merged.pop(key, None)
+
+    return merged
+
+
 def perform_completion_with_backoff(
     provider,
     prompt_with_variables,
@@ -1778,12 +1813,13 @@ def perform_completion_with_backoff(
     import litellm
     litellm.drop_params = True  # Auto-drop unsupported params (e.g., temperature for O-series/GPT-5)
 
-    extra_args = {"temperature": 0.01, "api_key": api_token, "base_url": base_url}
-    if json_response:
-        extra_args["response_format"] = {"type": "json_object"}
-
-    if kwargs.get("extra_args"):
-        extra_args.update(kwargs["extra_args"])
+    extra_args = _build_completion_extra_args(
+        provider=provider,
+        api_token=api_token,
+        base_url=base_url,
+        json_response=json_response,
+        extra_args=kwargs.get("extra_args"),
+    )
 
     for attempt in range(max_attempts):
         try:
@@ -1870,12 +1906,13 @@ async def aperform_completion_with_backoff(
     import asyncio
     litellm.drop_params = True  # Auto-drop unsupported params (e.g., temperature for O-series/GPT-5)
 
-    extra_args = {"temperature": 0.01, "api_key": api_token, "base_url": base_url}
-    if json_response:
-        extra_args["response_format"] = {"type": "json_object"}
-
-    if kwargs.get("extra_args"):
-        extra_args.update(kwargs["extra_args"])
+    extra_args = _build_completion_extra_args(
+        provider=provider,
+        api_token=api_token,
+        base_url=base_url,
+        json_response=json_response,
+        extra_args=kwargs.get("extra_args"),
+    )
 
     for attempt in range(max_attempts):
         try:
